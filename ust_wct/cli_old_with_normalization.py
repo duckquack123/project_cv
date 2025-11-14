@@ -1,0 +1,85 @@
+import os
+import torch
+import click
+from PIL import Image
+import torchvision.transforms as T
+
+from .encoder import VGGEncoder
+from .decoder import load_decoder
+from .wct import wct
+from .pipeline import stylize_multi_level
+
+
+def load_image(path: str, size: int = None):
+    img = Image.open(path).convert("RGB")
+    if size is not None:
+        img = img.resize((size, size))
+    tfm = T.Compose([
+        T.ToTensor(),
+        T.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
+    ])
+    return tfm(img).unsqueeze(0)
+
+
+def save_image(t: torch.Tensor, path: str):
+    mean = torch.tensor([0.485, 0.456, 0.406], device=t.device).view(1, 3, 1, 1)
+    std = torch.tensor([0.229, 0.224, 0.225], device=t.device).view(1, 3, 1, 1)
+    x = t * std + mean
+    x = x.clamp(0, 1)
+    x = T.ToPILImage()(x.squeeze(0).cpu())
+    x.save(path)
+
+
+@click.command()
+@click.option("--content", "content_path", type=click.Path(exists=True), required=True, help="Path to content image")
+@click.option("--style", "style_path", type=click.Path(exists=True), required=True, help="Path to style image")
+@click.option("--output", "output_path", type=click.Path(), required=True, help="Path to save output image")
+@click.option("--alpha", default=1.0, show_default=True, help="Style strength [0,1]")
+@click.option("--device", default="cpu", type=click.Choice(["cpu", "cuda"]), show_default=True)
+@click.option("--size", default=None, type=int, help="Optional square resize for both images")
+@click.option("--decoder-checkpoint", default=None, type=click.Path(exists=True), help="Optional decoder .pth path (single-level)")
+@click.option("--target-layer", default="relu4_1", type=click.Choice(["relu1_1","relu2_1","relu3_1","relu4_1","relu5_1"]) , show_default=True)
+@click.option("--multi", is_flag=True, help="Run cascaded multi-level WCT from relu5_1 to relu1_1")
+@click.option("--ckpts", default=None, help="Comma list of level=path pairs for decoders, e.g., relu4_1=dec4.pth, relu5_1=dec5.pth")
+@click.option("--alphas", default=None, help="Comma list of level=value, e.g., relu5_1=1.0,relu4_1=0.8,... for multi-level")
+def main(content_path, style_path, output_path, alpha, device, size, decoder_checkpoint, target_layer, multi, ckpts, alphas):
+    device = torch.device(device if torch.cuda.is_available() and device == "cuda" else "cpu")
+
+    c = load_image(content_path, size=size).to(device)
+    s = load_image(style_path, size=size).to(device)
+
+    if multi:
+        ckpt_map = None
+        if ckpts:
+            ckpt_map = {}
+            for pair in ckpts.split(","):
+                if not pair.strip():
+                    continue
+                lvl, path = pair.split("=", 1)
+                ckpt_map[lvl.strip()] = path.strip()
+        alpha_map = None
+        if alphas:
+            alpha_map = {}
+            for pair in alphas.split(","):
+                if not pair.strip():
+                    continue
+                lvl, val = pair.split("=", 1)
+                alpha_map[lvl.strip()] = float(val)
+        out = stylize_multi_level(c, s, device=device, alphas=alpha_map, decoder_ckpts=ckpt_map)
+    else:
+        enc = VGGEncoder().to(device).eval()
+        layer_channels = {"relu1_1":64, "relu2_1":128, "relu3_1":256, "relu4_1":512, "relu5_1":512}
+        dec = load_decoder(decoder_checkpoint, in_channels=layer_channels[target_layer], map_location=device)
+        dec = dec.to(device).eval()
+        with torch.no_grad():
+            f_c, _ = enc.encode_to(c, target_layer)
+            f_s, _ = enc.encode_to(s, target_layer)
+            f_t = wct(f_c, f_s, alpha=alpha)
+            out = dec(f_t)
+    os.makedirs(os.path.dirname(output_path) or ".", exist_ok=True)
+    save_image(out, output_path)
+    click.echo(f"Saved stylized image to {output_path}")
+
+
+if __name__ == "__main__":
+    main()

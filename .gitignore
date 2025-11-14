@@ -1,0 +1,19 @@
+# Ignore everything by default
+*
+
+# But include these directories
+!ust_wct/
+!ust_wct/**
+!content/
+!content/**
+!style/
+!style/**
+
+# Include all .sh files at the root
+!*.sh
+
+# Include .gitignore itself
+!.gitignore
+
+# Include README if you want to add one
+!README.md
